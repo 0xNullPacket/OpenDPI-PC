@@ -1,8 +1,28 @@
 import datetime
+import sys
 import customtkinter as ctk
 from engine import DpiProxyEngine
 
 ctk.set_appearance_mode("dark")
+
+
+def set_windows_proxy(enable: bool, server: str = "127.0.0.1:10808") -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+        import ctypes
+
+        path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_WRITE) as key:
+            winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 1 if enable else 0)
+            if enable:
+                winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, server)
+        ctypes.windll.Wininet.InternetSetOptionW(0, 39, 0, 0)
+        ctypes.windll.Wininet.InternetSetOptionW(0, 37, 0, 0)
+        return True
+    except Exception:
+        return False
 
 
 class OpenDPIDesktop(ctk.CTk):
@@ -17,7 +37,7 @@ class OpenDPIDesktop(ctk.CTk):
         self.engine = DpiProxyEngine(
             host="127.0.0.1",
             port=10808,
-            chunk_size=2,
+            chunk_size=3,
             log_callback=self.safe_log,
         )
 
@@ -125,7 +145,7 @@ class OpenDPIDesktop(ctk.CTk):
         )
         self.lbl_engine_title.pack(anchor="w", padx=14, pady=(12, 0))
         ctk.CTkLabel(
-            engine_card, text="TLS SNI Frag", text_color="#FF6F00", font=("Consolas", 13, "bold")
+            engine_card, text="TLS SNI Fast", text_color="#FF6F00", font=("Consolas", 13, "bold")
         ).pack(anchor="w", padx=14, pady=(2, 12))
 
         log_card = ctk.CTkFrame(
@@ -147,7 +167,7 @@ class OpenDPIDesktop(ctk.CTk):
             border_width=0,
         )
         self.txt_log.pack(fill="both", expand=True, padx=12, pady=(0, 12))
-        self.safe_log("[INIT] OpenDPI-PC v1.0 ready")
+        self.safe_log("[INIT] OpenDPI-PC v1.1 ready (Auto-Proxy + Fast Mode)")
 
     def toggle_lang(self):
         self.lang = "en" if self.is_tr() else "tr"
@@ -172,13 +192,18 @@ class OpenDPIDesktop(ctk.CTk):
     def toggle_engine(self):
         if not self.engine.is_running:
             self.engine.start()
+            ok = set_windows_proxy(True, "127.0.0.1:10808")
             self.update_state(True)
+            if ok:
+                self.safe_log("[PROXY] Windows sistem proxy açıldı" if self.is_tr() else "[PROXY] Windows system proxy enabled")
             self.safe_log(
-                "[ENGINE] TLS SNI parçalama aktif" if self.is_tr() else "[ENGINE] TLS SNI fragmentation active"
+                "[ENGINE] Hızlı TLS SNI parçalama aktif" if self.is_tr() else "[ENGINE] Fast TLS SNI fragmentation active"
             )
         else:
+            set_windows_proxy(False)
             self.engine.stop()
             self.update_state(False)
+            self.safe_log("[PROXY] Windows sistem proxy kapatıldı" if self.is_tr() else "[PROXY] Windows system proxy disabled")
 
     def update_state(self, active: bool):
         if active:
@@ -193,9 +218,9 @@ class OpenDPIDesktop(ctk.CTk):
                 text="● AKTİF" if self.is_tr() else "● ACTIVE", text_color="#00E676"
             )
             self.lbl_status.configure(
-                text="DPI Bypass çalışıyor • Trafik parçalanıyor"
+                text="DPI Bypass çalışıyor • Sistem proxy aktif"
                 if self.is_tr()
-                else "DPI Bypass running • Fragmenting traffic"
+                else "DPI Bypass running • System proxy active"
             )
         else:
             self.btn_toggle.configure(
@@ -223,6 +248,7 @@ class OpenDPIDesktop(ctk.CTk):
         self.txt_log.see("end")
 
     def on_close(self):
+        set_windows_proxy(False)
         if self.engine.is_running:
             self.engine.stop()
         self.destroy()
