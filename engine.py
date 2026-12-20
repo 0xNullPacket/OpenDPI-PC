@@ -1,6 +1,10 @@
 import asyncio
+import json
 import socket
+import ssl
 import threading
+import time
+import urllib.request
 
 
 class DpiProxyEngine:
@@ -13,6 +17,8 @@ class DpiProxyEngine:
         self._server = None
         self._thread = None
         self.is_running = False
+        self._dns_cache = {}
+        self._ssl_ctx = ssl.create_default_context()
 
     def log(self, message: str):
         if self.log_callback:
@@ -42,13 +48,50 @@ class DpiProxyEngine:
             self._server = self._loop.run_until_complete(
                 asyncio.start_server(self._handle_client, self.host, self.port, backlog=128)
             )
-            self.log(f"[OK] Listening on {self.host}:{self.port} (Fast Mode)")
+            self.log(f"[OK] Listening on {self.host}:{self.port} (Built-in DoH + Fast Mode)")
             self._loop.run_forever()
         except Exception as e:
             self.log(f"[ERR] {e}")
         finally:
             self.is_running = False
             self._loop.close()
+
+    def _resolve_doh_sync(self, domain: str) -> str:
+        # IP adresi zaten geldiyse direkt dön
+        try:
+            socket.inet_aton(domain)
+            return domain
+        except OSError:
+            pass
+
+        # Cache kontrolü (5 dakika geçerli)
+        cached = self._dns_cache.get(domain)
+        if cached and (time.time() - cached[1]) < 300:
+            return cached[0]
+
+        # Önce doğrudan IP üzerinden şifreli DNS (DoH) dene (İSS DNS engelini atlar)
+        urls = [
+            f"https://1.1.1.1/dns-query?name={domain}&type=A",
+            f"https://8.8.8.8/resolve?name={domain}&type=A",
+        ]
+        for url in urls:
+            try:
+                req = urllib.request.Request(
+                    url,
+                    headers={"Accept": "application/dns-json", "User-Agent": "OpenDPI-PC/1.2"},
+                )
+                with urllib.request.urlopen(req, context=self._ssl_ctx, timeout=4) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    for ans in data.get("Answer", []):
+                        if ans.get("type") == 1:
+                            ip = ans.get("data")
+                            self._dns_cache[domain] = (ip, time.time())
+                            return ip
+            except Exception:
+                continue
+
+        # Hiçbiri olmazsa sistem DNS'ine düş
+        return domain
 
     def _set_nodelay(self, writer: asyncio.StreamWriter):
         sock = writer.get_extra_info("socket")
@@ -102,8 +145,12 @@ class DpiProxyEngine:
             if method == "CONNECT":
                 host, port_str = target.rsplit(":", 1)
                 port = int(port_str)
+
+                # Alan adını kendi yerleşik şifreli DNS motorumuzla çöz
+                resolved_ip = await self._loop.run_in_executor(None, self._resolve_doh_sync, host)
+
                 remote_reader, remote_writer = await asyncio.wait_for(
-                    asyncio.open_connection(host, port), timeout=10.0
+                    asyncio.open_connection(resolved_ip, port), timeout=10.0
                 )
                 self._set_nodelay(remote_writer)
                 client_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
