@@ -38,8 +38,3 @@ jobs:
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-EOF
-
-git add .github/workflows/build-exe.yml
-git commit -m "Fix workflow YAML indentation"
-git push origin main
