@@ -8,7 +8,7 @@ import urllib.request
 
 
 class DpiProxyEngine:
-    def __init__(self, host="127.0.0.1", port=10808, chunk_size=3, log_callback=None):
+    def __init__(self, host="127.0.0.1", port=10808, chunk_size=2, log_callback=None):
         self.host = host
         self.port = port
         self.chunk_size = chunk_size
@@ -46,9 +46,9 @@ class DpiProxyEngine:
         asyncio.set_event_loop(self._loop)
         try:
             self._server = self._loop.run_until_complete(
-                asyncio.start_server(self._handle_client, self.host, self.port, backlog=128)
+                asyncio.start_server(self._handle_client, self.host, self.port, backlog=256)
             )
-            self.log(f"[OK] Listening on {self.host}:{self.port} (Built-in DoH + Fast Mode)")
+            self.log(f"[OK] Listening on {self.host}:{self.port} (Mobile-Port SNI Split + DoH)")
             self._loop.run_forever()
         except Exception as e:
             self.log(f"[ERR] {e}")
@@ -57,19 +57,16 @@ class DpiProxyEngine:
             self._loop.close()
 
     def _resolve_doh_sync(self, domain: str) -> str:
-        # IP adresi zaten geldiyse direkt dön
         try:
             socket.inet_aton(domain)
             return domain
         except OSError:
             pass
 
-        # Cache kontrolü (5 dakika geçerli)
         cached = self._dns_cache.get(domain)
-        if cached and (time.time() - cached[1]) < 300:
+        if cached and (time.time() - cached[1]) < 600:
             return cached[0]
 
-        # Önce doğrudan IP üzerinden şifreli DNS (DoH) dene (İSS DNS engelini atlar)
         urls = [
             f"https://1.1.1.1/dns-query?name={domain}&type=A",
             f"https://8.8.8.8/resolve?name={domain}&type=A",
@@ -78,9 +75,9 @@ class DpiProxyEngine:
             try:
                 req = urllib.request.Request(
                     url,
-                    headers={"Accept": "application/dns-json", "User-Agent": "OpenDPI-PC/1.2"},
+                    headers={"Accept": "application/dns-json", "User-Agent": "OpenDPI-PC/2.0"},
                 )
-                with urllib.request.urlopen(req, context=self._ssl_ctx, timeout=4) as resp:
+                with urllib.request.urlopen(req, context=self._ssl_ctx, timeout=2.0) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                     for ans in data.get("Answer", []):
                         if ans.get("type") == 1:
@@ -90,7 +87,6 @@ class DpiProxyEngine:
             except Exception:
                 continue
 
-        # Hiçbiri olmazsa sistem DNS'ine düş
         return domain
 
     def _set_nodelay(self, writer: asyncio.StreamWriter):
@@ -101,22 +97,47 @@ class DpiProxyEngine:
             except Exception:
                 pass
 
-    async def _pipe(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, fragment_first=False):
+    def _split_tls_client_hello(self, data: bytes, host: str):
+        # TLS Handshake (0x16 0x03) kontrolü
+        if len(data) < 6 or data[0] != 0x16 or data[1] != 0x03:
+            return [data]
+
+        # Önce TLS record başlığından böl (DPI'ların çoğunu şaşırtır)
+        chunks = []
+        host_bytes = host.encode("ascii", errors="ignore")
+        idx = data.find(host_bytes) if host_bytes else -1
+
+        if idx != -1 and len(host_bytes) > 2:
+            # SNI alan adının tam ortasından parçala (ör: disc | ord.com)
+            mid = idx + (len(host_bytes) // 2)
+            chunks.append(data[: self.chunk_size])
+            chunks.append(data[self.chunk_size : mid])
+            chunks.append(data[mid:])
+        else:
+            # Hostname bulunamazsa ilk paketi 3 küçük parçaya böl
+            c1 = self.chunk_size
+            c2 = min(len(data), c1 + 16)
+            chunks.append(data[:c1])
+            chunks.append(data[c1:c2])
+            chunks.append(data[c2:])
+
+        return [c for c in chunks if c]
+
+    async def _pipe(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, fragment_first=False, host=""):
         first_packet = True
         try:
             while not reader.at_eof():
                 data = await reader.read(65536)
                 if not data:
                     break
-                if fragment_first and first_packet and len(data) > 5 and data[0] == 0x16 and data[1] == 0x03:
+                if fragment_first and first_packet:
                     first_packet = False
-                    part1 = data[: self.chunk_size]
-                    part2 = data[self.chunk_size :]
-                    writer.write(part1)
-                    await writer.drain()
-                    await asyncio.sleep(0.002)
-                    writer.write(part2)
-                    await writer.drain()
+                    parts = self._split_tls_client_hello(data, host)
+                    for i, part in enumerate(parts):
+                        writer.write(part)
+                        await writer.drain()
+                        if i < len(parts) - 1:
+                            await asyncio.sleep(0.001)
                 else:
                     first_packet = False
                     writer.write(data)
@@ -133,7 +154,7 @@ class DpiProxyEngine:
     async def _handle_client(self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter):
         self._set_nodelay(client_writer)
         try:
-            header = await asyncio.wait_for(client_reader.readuntil(b"\r\n\r\n"), timeout=10.0)
+            header = await asyncio.wait_for(client_reader.readuntil(b"\r\n\r\n"), timeout=8.0)
             first_line = header.split(b"\r\n", 1)[0].decode(errors="ignore")
             parts = first_line.split()
             if len(parts) < 2:
@@ -146,19 +167,18 @@ class DpiProxyEngine:
                 host, port_str = target.rsplit(":", 1)
                 port = int(port_str)
 
-                # Alan adını kendi yerleşik şifreli DNS motorumuzla çöz
                 resolved_ip = await self._loop.run_in_executor(None, self._resolve_doh_sync, host)
 
                 remote_reader, remote_writer = await asyncio.wait_for(
-                    asyncio.open_connection(resolved_ip, port), timeout=10.0
+                    asyncio.open_connection(resolved_ip, port), timeout=8.0
                 )
                 self._set_nodelay(remote_writer)
                 client_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await client_writer.drain()
 
                 await asyncio.gather(
-                    self._pipe(client_reader, remote_writer, fragment_first=True),
-                    self._pipe(remote_reader, client_writer, fragment_first=False),
+                    self._pipe(client_reader, remote_writer, fragment_first=True, host=host),
+                    self._pipe(remote_reader, client_writer, fragment_first=False, host=host),
                 )
             else:
                 client_writer.write(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
